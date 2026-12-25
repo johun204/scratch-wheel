@@ -23,6 +23,7 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.util.Log
@@ -46,6 +47,8 @@ class ScratchService : Service() {
         const val TAPE_SEC = 120
         const val SEC_PER_TURN = 1.8 // LP판(33⅓rpm) 한 바퀴
         private const val BLOCK = 192 // 4ms
+        private const val FADE = 0.1 // 원본에 넘겨줄 때 조각마다 줄이는 크기 (40ms에 걸쳐 사라진다)
+        private const val HANDOFF_LIMIT_MS = 1500 // 원본이 이때까지 소리를 안 내면 기다리지 않는다
 
         var instance: ScratchService? = null
             private set
@@ -63,19 +66,29 @@ class ScratchService : Service() {
 
     private val sessions by lazy { getSystemService(MediaSessionManager::class.java) }
     private var media: MediaController? = null
+
+    @Volatile
     private var state: PlaybackState? = null
     private var trackKey: String? = null
+
+    @Volatile
     private var settleUntil = 0L // 우리가 옮긴 직후에 오는 상태 변화는 무시한다
 
     @Volatile
     private var sourcePlaying = false
 
     @Volatile
+    private var srcSpeed = 1.0 // 원본 앱의 배속
+
+    @Volatile
+    private var reanchor = false // 원본 앱에서 직접 위치를 옮겼다
+
+    @Volatile
     private var lastSoundAt = 0L
 
     val title get() = media?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
     val artist get() = media?.metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-    val spinning get() = sourcePlaying && !grabbed
+    val spinning get() = !grabbed && (sourcePlaying || cueAt >= 0)
 
     /** 화면에 띄울 안내. 문제가 없으면 null */
     val problem: String?
@@ -109,28 +122,39 @@ class ScratchService : Service() {
         media = next
         next?.registerCallback(onMedia, main)
         state = null
-        tape.clear()
+        newTape()
         checkTrack()
         update(next?.playbackState)
     }
 
+    private fun newTape() {
+        tape.clear()
+        cueAt = -1
+        reanchor = true
+    }
+
     private fun checkTrack() {
         val key = "$title/$artist"
-        if (key != trackKey) tape.clear()
+        if (key != trackKey) newTape()
         trackKey = key
     }
 
     private fun update(s: PlaybackState?) {
         val now = SystemClock.elapsedRealtime()
         val old = state
-        // 원본 앱에서 직접 위치를 옮겼으면 담아 둔 소리와 이어지지 않는다
         if (!grabbed && now > settleUntil && old != null && s != null && abs(position(s, now) - position(old, now)) > 1500) {
-            tape.clear()
+            reanchor = true
+        }
+        val speed = s?.playbackSpeed?.toDouble() ?: 0.0
+        if (speed > 0 && speed != srcSpeed) { // 배속이 다르면 담아 둔 소리와 속도가 맞지 않는다
+            srcSpeed = speed
+            newTape()
         }
         state = s
         val playing = s?.state == PlaybackState.STATE_PLAYING
         if (playing && !sourcePlaying) lastSoundAt = now
         sourcePlaying = playing
+        if (grabbed && s?.state == PlaybackState.STATE_PAUSED) sourceAt = frames(s.position.toDouble())
     }
 
     private fun position(s: PlaybackState, now: Long): Double {
@@ -138,68 +162,101 @@ class ScratchService : Service() {
         return s.position + moved
     }
 
+    // 테이프 위치(프레임) ↔ 곡 위치(ms)
+    private fun frames(ms: Double) = ms * RATE / 1000 / srcSpeed
+    private fun ms(frames: Double) = (frames * 1000 / RATE * srcSpeed).toLong()
+
     val durationMs get() = media?.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
     val positionMs: Long
-        get() = if (grabbed) headMs() else state?.let { position(it, SystemClock.elapsedRealtime()).toLong() } ?: 0L
+        get() = if (grabbed || cueAt >= 0) ms(tape.head)
+        else state?.let { position(it, SystemClock.elapsedRealtime()).toLong() } ?: 0L
 
     fun togglePlay() {
         val c = media?.transportControls ?: return
-        if (sourcePlaying) c.pause() else c.play()
+        if (sourcePlaying || cueAt >= 0) c.pause() else c.play()
+        cueAt = -1
+        settleUntil = 0
     }
 
     // ---- 휠 ----
 
     @Volatile
     private var grabbed = false
-
-    @Volatile
-    private var target = 0.0
     private val wake = Semaphore(0)
     private var resume = false
-    private var grabFrame = 0.0
-    private var grabMs = 0.0
-    private var grabSpeed = 1.0
+    private var grabAt = 0.0
+    private var sourceAt = 0.0 // 원본 앱이 멈춰 있는 위치
 
-    private fun headMs() = (grabMs + (tape.head - grabFrame) / RATE * 1000 * grabSpeed).toLong()
+    // 놓은 뒤 원본이 다시 소리를 낼 때까지의 상태
+    @Volatile
+    private var cueAt = -1L // 원본의 첫 소리가 놓일 테이프 위치. 기다리는 중이 아니면 -1
+
+    @Volatile
+    private var releasedAt = 0L
+
+    @Volatile
+    private var silent = false // 잡은 뒤로 원본이 실제로 조용해진 적이 있는가
+
+    @Volatile
+    private var resumeMs = 250.0 // 원본이 다시 소리 내기까지 걸리는 시간. 놓을 때마다 배운다
 
     fun grab() {
         if (grabbed) return
         val s = state ?: return
-        resume = sourcePlaying
-        grabMs = position(s, SystemClock.elapsedRealtime())
-        grabSpeed = s.playbackSpeed.toDouble().takeIf { it > 0 } ?: 1.0
-        tape.grab(resume)
-        grabFrame = tape.head
-        target = grabFrame
+        val now = SystemClock.elapsedRealtime()
+        val waiting = cueAt >= 0
+        resume = sourcePlaying || waiting || (now < settleUntil && resume)
+        if (waiting) {
+            grabAt = tape.head // 원본이 돌아오기 전에 다시 잡았다. 들리던 곳에서 이어 간다
+        } else {
+            val at = frames(position(s, now))
+            grabAt = if (now < settleUntil || abs(tape.write - at) < RATE) tape.write.toDouble() else at
+            sourceAt = grabAt
+        }
+        silent = !resume
+        cueAt = -1
+        tape.grab(seconds(), grabAt, resume)
         grabbed = true
         wake.release()
         if (resume) media?.transportControls?.pause()
-        Log.d(TAG, "grab ${grabMs.toLong()}ms playing=$resume")
     }
 
-    /** [turns] 는 잡은 뒤로 돌린 바퀴 수 (시계 방향이 +) */
-    fun drag(turns: Double) {
+    /** [turns] 는 잡은 뒤로 돌린 바퀴 수(시계 방향이 +), [time] 은 손이 거기 있던 시각(초) */
+    fun drag(time: Double, turns: Double) {
         if (!grabbed) return
-        val perMs = RATE / 1000.0 / grabSpeed
-        val first = grabFrame - grabMs * perMs
-        val end = if (durationMs > 0) grabFrame + (durationMs - grabMs) * perMs else Double.MAX_VALUE
-        target = (grabFrame + turns * SEC_PER_TURN * RATE).coerceIn(first, maxOf(first, end))
+        val end = if (durationMs > 0) frames(durationMs.toDouble()) else Double.MAX_VALUE
+        tape.move(time, (grabAt + turns * SEC_PER_TURN * RATE).coerceIn(0.0, maxOf(0.0, end)))
     }
 
     fun release() {
         if (!grabbed) return
-        val to = headMs().coerceAtLeast(0)
         val now = SystemClock.elapsedRealtime()
-        tape.release()
+        val at = tape.coast()
+        val lead = resumeMs * RATE / 1000
+        val to = when {
+            abs(at - grabAt) < RATE / 20 -> sourceAt // 돌리지 않고 잡기만 했다
+            // 이어질 소리가 테이프에 있으면 그걸 들려주는 동안 원본은 그만큼 앞에서 기다리게 한다
+            resume && tape.covers(at, at + lead + RATE / 4) -> at + lead
+            else -> at
+        }
         settleUntil = now + 2000
+        releasedAt = now
+        if (resume) cueAt = to.toLong() else tape.cue(to.toLong())
         grabbed = false
         media?.transportControls?.run {
-            seekTo(to)
+            if (abs(to - sourceAt) > RATE / 20) seekTo(ms(to))
             if (resume) play()
         }
-        Log.d(TAG, "release ${to}ms (${to - grabMs.toLong()}ms 이동)")
+        sourceAt = to
+        Log.i(TAG, "놓음: ${ms(at - grabAt)}ms 이동, 실제 소리 ${tape.realPercent}%%, 최고 %.1f배".format(tape.topSpeed))
         repick()
     }
+
+    /** 놓은 뒤 원본이 아직 조용해서 테이프로 공백을 메워야 하는가 */
+    private fun bridging() = cueAt >= 0 && silent && SystemClock.elapsedRealtime() - releasedAt < HANDOFF_LIMIT_MS
+
+    // MotionEvent 시각과 같은 시계
+    private fun seconds() = System.nanoTime() / 1e9
 
     // ---- 소리 ----
 
@@ -223,18 +280,43 @@ class ScratchService : Service() {
         rec.startRecording()
         thread(name = "capture") {
             val buf = ShortArray(960) // 10ms
-            var waiting = true // 다시 재생한 뒤 첫 소리가 날 때까지의 무음은 담지 않아야 테이프가 이어진다
+            var waiting = true // 첫 소리가 날 때까지의 무음은 담지 않고, 첫 소리의 위치를 테이프에 맞춘다
             while (alive) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n < 0) break
+                val now = SystemClock.elapsedRealtime()
                 val sound = (0 until n).any { buf[it].toInt() != 0 }
-                if (sound) lastSoundAt = SystemClock.elapsedRealtime()
-                if (grabbed || !sourcePlaying) {
+                if (sound) lastSoundAt = now else silent = true
+                if (grabbed) {
                     waiting = true
                     continue
                 }
-                if (waiting && !sound) continue
-                waiting = false
+                if (reanchor) {
+                    reanchor = false
+                    waiting = true
+                }
+                if (waiting) {
+                    val cue = cueAt
+                    if (cue >= 0 && now - releasedAt < HANDOFF_LIMIT_MS) {
+                        if (!sound || !silent) continue // 멈추기 전의 소리가 아직 새어 나오는 중
+                        tape.cue(cue)
+                        val took = now - releasedAt
+                        resumeMs += (took - resumeMs) * 0.5
+                        Log.i(TAG, "원본 소리 복귀 ${took}ms (예상값 ${resumeMs.toInt()}ms)")
+                    } else {
+                        val s = state
+                        if (!sound || !sourcePlaying || s == null) {
+                            if (cue >= 0) cueAt = -1
+                            continue
+                        }
+                        tape.cue(frames(position(s, now)).toLong())
+                    }
+                    cueAt = -1
+                    waiting = false
+                } else if (!sourcePlaying && now > settleUntil) {
+                    waiting = true
+                    continue
+                }
                 tape.append(buf, n / 2)
             }
         }
@@ -259,23 +341,23 @@ class ScratchService : Service() {
                 AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
             )
             .build()
-        thread(name = "scratch", priority = Thread.MAX_PRIORITY) {
+        thread(name = "scratch") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val out = ShortArray(BLOCK * 2)
             while (alive) {
                 wake.acquire()
                 if (!alive) break
                 track.play()
-                var peak = 0
-                while (alive && grabbed) {
-                    tape.render(target, out, BLOCK, false)
-                    peak = maxOf(peak, out.maxOf { abs(it.toInt()) })
+                var gain = 1.0
+                // 잡고 있는 동안, 그리고 놓은 뒤 원본이 소리를 되찾을 때까지 소리를 낸다
+                while (alive && (grabbed || gain > 0)) {
+                    val next = if (grabbed || bridging()) minOf(1.0, gain + 0.25) else maxOf(0.0, gain - FADE)
+                    tape.render(seconds(), out, BLOCK, gain, next)
+                    gain = next
                     if (track.write(out, 0, out.size) < 0) break
                 }
-                // 놓은 순간 헤드 위치는 이미 정해졌으므로 여기서 더 움직여도 상관없다
-                tape.render(target, out, BLOCK, true)
-                track.write(out, 0, out.size)
                 track.stop()
-                Log.d(TAG, "긁은 소리 최대 크기 $peak, 끊김 ${track.underrunCount}")
+                Log.i(TAG, "소리 끊김 누적 ${track.underrunCount}")
             }
             track.release()
         }

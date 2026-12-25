@@ -94,12 +94,10 @@ class WheelView(context: Context) : View(context) {
                 s.grab()
             }
             MotionEvent.ACTION_MOVE -> if (holding) {
-                val now = degrees(x, y)
-                val step = (now - lastTouch + 540) % 360 - 180 // 가까운 쪽으로 돈 각도
-                lastTouch = now
-                turned += step
-                angle += step
-                service?.drag(turned / 360)
+                for (i in 0 until e.historySize) {
+                    turn(e.getHistoricalEventTimeNanos(i), e.getHistoricalX(i) - cx, e.getHistoricalY(i) - cy)
+                }
+                turn(e.eventTimeNanos, x, y)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (holding) {
                 holding = false
@@ -107,6 +105,15 @@ class WheelView(context: Context) : View(context) {
             }
         }
         return true
+    }
+
+    private fun turn(nanos: Long, x: Float, y: Float) {
+        val now = degrees(x, y)
+        val step = (now - lastTouch + 540) % 360 - 180 // 가까운 쪽으로 돈 각도
+        lastTouch = now
+        turned += step
+        angle += step
+        service?.drag(nanos / 1e9, turned / 360)
     }
 
     private fun degrees(x: Float, y: Float) = Math.toDegrees(atan2(y, x).toDouble())
