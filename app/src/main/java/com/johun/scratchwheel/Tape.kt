@@ -12,6 +12,7 @@ class Tape(private val rate: Int, seconds: Int) {
     companion object {
         const val FOLLOW_SEC = 0.010 // 헤드가 손가락을 따라잡는 시간. 줄이면 날카롭고 늘리면 묵직하다
         const val INERTIA_SEC = 0.003 // 속도가 바뀌는 데 걸리는 시간
+        const val MAX_SPEED = 3.0 // 이보다 빠르면 음악이 아니라 끼익 소리로 들린다
         private const val LOOP_SEC = 2.0
         private const val MIN_LOOP_SEC = 0.5 // 이보다 짧은 조각을 반복하면 음악이 아니라 윙 소리가 된다
         private const val BLEND_SEC = 0.01
@@ -79,6 +80,7 @@ class Tape(private val rate: Int, seconds: Int) {
         private set
     private var speed = 0.0
     private var coasting = false
+    private var slip = 0.0 // 손이 최고 속도보다 빨라 판 위에서 미끄러진 거리
 
     // 최근 손가락 궤적 (시각, 위치). 소리는 조금 지난 시각의 궤적을 따라가므로 터치 간격의 계단이 들리지 않는다
     private val times = DoubleArray(16)
@@ -100,11 +102,12 @@ class Tape(private val rate: Int, seconds: Int) {
         head = at
         speed = if (playing) 1.0 else 0.0
         coasting = false
+        slip = 0.0
         times[0] = now
         spots[0] = at
         points = 1
         gap = 1 / 120.0
-        clock = now
+        clock = now - delay()
         total = 0
         real = 0
         topSpeed = 0.0
@@ -118,6 +121,9 @@ class Tape(private val rate: Int, seconds: Int) {
         else gap += (dt.coerceIn(0.004, 0.02) - gap) * 0.2
         point(time, to)
     }
+
+    /** 다음 터치가 도착하기 전에 궤적이 바닥나지 않도록 뒤처져 읽는 시간 */
+    private fun delay() = gap * 1.3 + 0.005
 
     private fun point(time: Double, spot: Double) {
         if (points == times.size) {
@@ -140,13 +146,17 @@ class Tape(private val rate: Int, seconds: Int) {
     /** 소리 한 조각을 만든다. 크기는 [g0] 에서 [g1] 로 이어진다. */
     @Synchronized
     fun render(now: Double, out: ShortArray, frames: Int, g0: Double, g1: Double) {
-        val delay = gap * 1.3 + 0.005
-        val late = now - delay - clock
+        val late = now - delay() - clock
         clock += if (abs(late) > 0.02) late else late * 0.02
         val follow = 1 / (FOLLOW_SEC * rate)
         val inertia = 1 - exp(-1 / (INERTIA_SEC * rate))
         for (i in 0 until frames) {
-            val want = if (coasting) 1.0 else (finger(clock + i.toDouble() / rate) - head) * follow
+            var want = 1.0
+            if (!coasting) {
+                val ahead = finger(clock + i.toDouble() / rate) - slip - head
+                want = (ahead * follow).coerceIn(-MAX_SPEED, MAX_SPEED)
+                slip += ahead - want / follow // 손이 멈추면 밀린 거리를 뒤쫓지 않고 판도 바로 멈춘다
+            }
             speed += (want - speed) * inertia
             head += speed
             val v = abs(speed)

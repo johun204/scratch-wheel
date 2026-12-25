@@ -9,7 +9,6 @@ import android.graphics.SweepGradient
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -25,7 +24,8 @@ class WheelView(context: Context) : View(context) {
 
     private var angle = 0.0 // 도
     private var lastFrame = 0L
-    private var lastTouch = 0.0
+    private var lastX = 0f
+    private var lastY = 0f
     private var turned = 0.0 // 잡은 뒤로 돌린 각도
     private var holding = false
 
@@ -88,7 +88,8 @@ class WheelView(context: Context) : View(context) {
                 }
                 requestUnbufferedDispatch(e) // 화면 주기를 기다리지 않고 바로 받아야 소리가 손을 따라온다
                 parent.requestDisallowInterceptTouchEvent(true)
-                lastTouch = degrees(x, y)
+                lastX = x
+                lastY = y
                 turned = 0.0
                 holding = true
                 s.grab()
@@ -108,15 +109,15 @@ class WheelView(context: Context) : View(context) {
     }
 
     private fun turn(nanos: Long, x: Float, y: Float) {
-        val now = degrees(x, y)
-        val step = (now - lastTouch + 540) % 360 - 180 // 가까운 쪽으로 돈 각도
-        lastTouch = now
+        // 중심 가까이에서는 손이 조금만 움직여도 각도가 크게 튀므로, 판 절반 안쪽은 절반 지점에 있는 것으로 친다
+        val r2 = maxOf(hypot(lastX, lastY) * hypot(x, y), radius * radius / 4)
+        val step = Math.toDegrees(((lastX * y - lastY * x) / r2).toDouble())
+        lastX = x
+        lastY = y
         turned += step
         angle += step
         service?.drag(nanos / 1e9, turned / 360)
     }
-
-    private fun degrees(x: Float, y: Float) = Math.toDegrees(atan2(y, x).toDouble())
 
     private companion object {
         const val HUB = 0.34f
