@@ -97,22 +97,20 @@ class TapeTest {
     @Test
     fun `빨리 돌려도 고음이 잡음으로 접히지 않는다`() {
         val t = Tape(rate, 4)
-        // 15kHz 를 3배로 돌리면 45kHz. 들리면 안 되는 소리다
+        // 15kHz 를 4배로 돌리면 60kHz. 들리면 안 되는 소리다
         t.append(ShortArray(3 * rate * 2) { (10000 * sin(2 * PI * 15000 * (it / 2) / rate)).toInt().toShort() }, 3 * rate)
-        val out = t.scratch(0.0, 3.0, 0.6)
+        val out = t.scratch(0.0, 4.0, 0.6)
         assertTrue("${out.drop(4800).max()}", out.slice(4800 until 24000).maxOf { abs(it) } < 2500)
     }
 
     @Test
-    fun `손이 아무리 빨라도 3배속을 넘지 않고 손을 멈추면 따라 멈춘다`() {
+    fun `손이 빠르면 빠른 대로 따라가고 손을 멈추면 그 자리에 선다`() {
         val t = Tape(rate, 8)
         t.append(ramp(0, 6 * rate), 6 * rate)
-        t.scratch(6.0 * rate, -20.0, 0.5)
-        assertTrue("${t.topSpeed}", t.topSpeed <= Tape.MAX_SPEED + 1e-6)
-        assertEquals(4.5 * rate, t.head, 0.1 * rate) // 0.5초 동안 3배속
-        val stopped = t.head
+        t.scratch(6.0 * rate, -10.0, 0.5)
+        assertEquals(10.0, t.topSpeed, 1.0) // 속도 제한이 없고, 튀지도 않는다
         t.render(0.5, ShortArray(rate), rate / 2, 1.0, 1.0)
-        assertEquals(stopped, t.head, 0.1 * rate) // 미끄러진 9초를 뒤쫓지 않는다
+        assertEquals(1.0 * rate, t.head, 0.15 * rate)
     }
 
     @Test
