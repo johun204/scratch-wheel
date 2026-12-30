@@ -18,6 +18,7 @@ class WheelView(context: Context) : View(context) {
     private val service get() = ScratchService.instance
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shine = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val haptics = Haptics(context)
     private var cx = 0f
     private var cy = 0f
     private var radius = 0f
@@ -92,6 +93,7 @@ class WheelView(context: Context) : View(context) {
                 lastY = y
                 turned = 0.0
                 holding = true
+                haptics.grab(e.eventTimeNanos / 1e9)
                 s.grab()
             }
             MotionEvent.ACTION_MOVE -> if (holding) {
@@ -117,6 +119,7 @@ class WheelView(context: Context) : View(context) {
         turned += step
         angle += step
         service?.drag(nanos / 1e9, turned / 360)
+        haptics.move(nanos / 1e9, step)
     }
 
     private companion object {
