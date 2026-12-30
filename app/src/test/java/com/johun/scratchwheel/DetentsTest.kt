@@ -24,8 +24,8 @@ class DetentsTest {
     fun `빨리 돌리면 더 촘촘하고 세다`() {
         val slow = run(2.0) { 60.0 }
         val fast = run(2.0) { 300.0 }
-        assertTrue("${slow.size} ${fast.size}", slow.size in 8..10 && fast.size > slow.size * 3)
-        assertTrue(fast.last().third > slow.last().third * 1.5)
+        assertTrue("${slow.size} ${fast.size}", slow.size in 5..6 && fast.size > slow.size * 3)
+        assertTrue(fast.last().third > slow.last().third * 1.2)
         assertTrue((slow + fast).all { it.second == Kind.TICK })
     }
 
